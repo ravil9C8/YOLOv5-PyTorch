@@ -121,7 +121,10 @@ def init_distributed_mode(args):
     else:
         print("Not using distributed mode")
         args.distributed = False
+        args.rank = 0
         args.gpu = 0
+        if not getattr(args, "world_size", None):
+            args.world_size = 1
         return
 
     args.distributed = True

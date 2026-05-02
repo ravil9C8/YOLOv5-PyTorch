@@ -10,7 +10,7 @@ from .transform import Transformer
 class YOLOv5(nn.Module):
     def __init__(self, num_classes, model_size=(0.33, 0.5),
                  match_thresh=4, giou_ratio=1, img_sizes=(320, 416),
-                 score_thresh=0.1, nms_thresh=0.6, detections=100):
+                 score_thresh=0.25, nms_thresh=0.6, detections=100):
         super().__init__()
         # original
         anchors1 = [

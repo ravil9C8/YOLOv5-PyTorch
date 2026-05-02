@@ -7,11 +7,136 @@ import time
 import torch
 
 import yolo
-    
+
+_AUTO_CKPT_SAVE_PATH = object()
+
+
+def _maybe_barrier(args):
+    if getattr(args, "distributed", False) and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+
+
+def _compatible_state_dict(model, pretrained_sd):
+    """
+    Keep only pretrained tensors that exist on the model with identical shape.
+    COCO checkpoints use a wider detection head than custom datasets (e.g. 255 vs 27
+    outputs); strict=False alone does not skip shape mismatches.
+    """
+    msd = model.state_dict()
+    filtered = {}
+    skipped_shape = []
+    for key, tensor in pretrained_sd.items():
+        if key not in msd:
+            continue
+        if msd[key].shape != tensor.shape:
+            skipped_shape.append(key)
+            continue
+        filtered[key] = tensor
+    return filtered, skipped_shape
+
+
+def _load_pretrained_weights(path, device, model_without_ddp, ema_without_ddp, ema):
+    """Load Okery / COCO pretrained into backbone + matched layers; refresh head when class count differs."""
+    checkpoint = torch.load(path, map_location=device)
+    raw = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
+    state, skipped_shape = _compatible_state_dict(model_without_ddp, raw)
+    missing, unexpected = model_without_ddp.load_state_dict(state, strict=False)
+    print(
+        "Loaded pretrained weights from {}".format(path)
+    )
+    print(
+        "  layers copied: {}; missing: {}; unexpected: {}; skipped (shape mismatch): {}".format(
+            len(state),
+            len(missing),
+            len(unexpected),
+            len(skipped_shape),
+        )
+    )
+    if skipped_shape:
+        kshow = skipped_shape[:3]
+        detail = ", ".join(kshow) + (" ..." if len(skipped_shape) > 3 else "")
+        print("  detection head / mismatched layers left at init: {}".format(detail))
+    if isinstance(checkpoint, dict) and "ema" in checkpoint and checkpoint["ema"]:
+        try:
+            ema_raw = checkpoint["ema"][0]
+            ema_state, ema_skipped = _compatible_state_dict(ema_without_ddp, ema_raw)
+            ema_without_ddp.load_state_dict(ema_state, strict=False)
+            ema.updates = checkpoint["ema"][1]
+            if ema_skipped:
+                print("  EMA: skipped {} keys with shape mismatch (head re-init)".format(len(ema_skipped)))
+        except Exception as ex:
+            print("Warning: pretrained EMA not applied: {}".format(ex))
+
+
+def resolve_coco_data_paths(data_dir):
+    """
+    Return ([train_images_root, val_images_root], [train_ann, val_ann], description).
+
+    Prefer MS COCO 2017-style layout if present; otherwise accept Roboflow-style
+    COCO exports (train/valid + _annotations.coco.json under each split folder).
+    """
+    root = os.path.abspath(os.path.expanduser(data_dir))
+
+    legacy_train_ann = os.path.join(root, "annotations", "instances_train2017.json")
+    legacy_val_ann = os.path.join(root, "annotations", "instances_val2017.json")
+    legacy_train_img = os.path.join(root, "train2017")
+    legacy_val_img = os.path.join(root, "val2017")
+    if (
+        os.path.isfile(legacy_train_ann)
+        and os.path.isfile(legacy_val_ann)
+        and os.path.isdir(legacy_train_img)
+        and os.path.isdir(legacy_val_img)
+    ):
+        layout = (
+            "MS COCO 2017 layout: train2017/, val2017/, "
+            "annotations/instances_train2017.json & instances_val2017.json"
+        )
+        return [legacy_train_img, legacy_val_img], [legacy_train_ann, legacy_val_ann], layout
+
+    train_names = ("train", "training")
+    val_names = ("valid", "val", "validation", "dev")
+    train_img = next((os.path.join(root, n) for n in train_names if os.path.isdir(os.path.join(root, n))), None)
+    val_img = next((os.path.join(root, n) for n in val_names if os.path.isdir(os.path.join(root, n))), None)
+
+    def ann_in_split(split_dir):
+        cand = os.path.join(split_dir, "_annotations.coco.json")
+        if os.path.isfile(cand):
+            return cand
+        if not os.path.isdir(split_dir):
+            return None
+        for fname in sorted(os.listdir(split_dir)):
+            if fname.lower().endswith(".json"):
+                p = os.path.join(split_dir, fname)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    train_ann = ann_in_split(train_img) if train_img else None
+    val_ann = ann_in_split(val_img) if val_img else None
+    if train_img and val_img and train_ann and val_ann:
+        layout = (
+            "Roboflow COCO export: train/valid (or val) folders with JSON annotations per split "
+            "(e.g. _annotations.coco.json)"
+        )
+        return [train_img, val_img], [train_ann, val_ann], layout
+
+    hint = (
+        "Expected either (1) MS COCO 2017: {root}/train2017, val2017, annotations/instances_*.json "
+        "or (2) Roboflow-style: {root}/train, valid, each with images + _annotations.coco.json "
+        "(or another .json)."
+    ).format(root=root)
+    raise RuntimeError("Could not resolve COCO paths under {}\n{}".format(data_dir, hint))
+
 
 def main(args):
     # Prepare for distributed training
     yolo.init_distributed_mode(args)
+    if yolo.get_rank() == 0:
+        os.makedirs(args.run_output_dir, exist_ok=True)
+    _maybe_barrier(args)
+    if yolo.get_rank() == 0:
+        print("Saving checkpoints and results under: {}\n".format(args.run_output_dir))
+
     begin_time = time.time()
     print(time.asctime(time.localtime(begin_time)))
     
@@ -33,11 +158,18 @@ def main(args):
     # NVIDIA DALI, much faster data loader.
     DALI = cuda & yolo.DALI & args.dali & (args.dataset == "coco")
     
-    # The code below is for COCO 2017 dataset
-    # If you're using VOC dataset or COCO 2012 dataset, remember to revise the code
-    splits = ("train2017", "val2017")
-    file_roots = [os.path.join(args.data_dir, x) for x in splits]
-    ann_files = [os.path.join(args.data_dir, "annotations/instances_{}.json".format(x)) for x in splits]
+    # COCO paths: supports MS COCO 2017 folders or Roboflow COCO exports under --data-dir.
+    # If you're using VOC or COCO 2012 datasets, revise the VOC branch below.
+    if args.dataset == "coco":
+        file_roots, ann_files, layout_desc = resolve_coco_data_paths(args.data_dir)
+        if yolo.get_rank() == 0:
+            print("COCO data layout: {}\n".format(layout_desc))
+    else:
+        splits = ("train2017", "val2017")
+        file_roots = [os.path.join(args.data_dir, x) for x in splits]
+        ann_files = [
+            os.path.join(args.data_dir, "annotations/instances_{}.json".format(x)) for x in splits
+        ]
     if DALI:
         # Currently only support COCO dataset; support distributed training
         
@@ -83,12 +215,28 @@ def main(args):
         d_test = yolo.DataPrefetcher(data_loader_test) if cuda else data_loader_test
         
     args.warmup_iters = max(1000, 3 * len(d_train))
-    
+
+    # Mosaic combines 4 images per tile; transformer requires len(batch) % 4 == 0.
+    if args.mosaic and args.batch_size % 4 != 0:
+        print(
+            "Warning: mosaic needs --batch-size divisible by 4 (got {}). "
+            "Disabling mosaic; use BATCH_SIZE=4,8,... or omit --mosaic.".format(args.batch_size)
+        )
+        args.mosaic = False
+
     # -------------------------------------------------------------------------- #
 
     print(args)
     yolo.setup_seed(args.seed)
-    
+    # Variable input heights/widths (multi-scale train) makes cuDNN autotune many distinct
+    # conv shapes when benchmark=True, which tends to inflate reserved GPU memory over time.
+    if cuda and len(set(args.img_sizes)) > 1:
+        torch.backends.cudnn.benchmark = False
+        if yolo.get_rank() == 0:
+            print(
+                "Multi-scale (--img-sizes): cudnn.benchmark=False to avoid growing GPU workspaces.\n"
+            )
+
     model_sizes = {"small": (0.33, 0.5), "medium": (0.67, 0.75), "large": (1, 1), "extreme": (1.33, 1.25)}
     num_classes = len(d_train.dataset.classes)
     model = yolo.YOLOv5(num_classes, model_sizes[args.model_size], img_sizes=args.img_sizes).to(device)
@@ -127,7 +275,7 @@ def main(args):
     start_epoch = 0
     ckpts = yolo.find_ckpts(args.ckpt_path)
     if ckpts:
-        checkpoint = torch.load(ckpts[-1], map_location=device) # load last checkpoint
+        checkpoint = torch.load(ckpts[-1], map_location=device) # load last checkpoint in this run's folder
         model_without_ddp.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         start_epoch = checkpoint["epochs"]
@@ -135,6 +283,11 @@ def main(args):
         ema.updates = checkpoint["ema"][1]
         del checkpoint
         if cuda: torch.cuda.empty_cache()
+    elif getattr(args, "pretrained_path", None) and os.path.isfile(args.pretrained_path):
+        _load_pretrained_weights(args.pretrained_path, device, model_without_ddp, ema_without_ddp, ema)
+        if cuda: torch.cuda.empty_cache()
+    elif getattr(args, "pretrained_path", None) and yolo.get_rank() == 0:
+        print("Pretrained path not found (skipped): {}\n".format(args.pretrained_path))
 
     since = time.time()
     print("\nalready trained: {} epochs; to {} epochs".format(start_epoch, args.epochs))
@@ -188,7 +341,24 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", default="coco") # style of dataset, choice: ["coco", "voc"]
     parser.add_argument("--data-dir", default="/data/coco2017") # root directory of the dataset
     parser.add_argument("--dali", action="store_true") # NVIDIA's DataLoader, faster but without random affine
-    parser.add_argument("--ckpt-path") # basic checkpoint path
+    parser.add_argument(
+        "--run-output-dir",
+        default=None,
+        help="Directory for checkpoint-*.pth and results.json. Default: <parent-of-repo>/<unix_timestamp>.",
+    )
+    parser.add_argument(
+        "--pretrained-path",
+        default=None,
+        help="Initial weights (e.g. Okery yolov5s_coco.pth). Loaded when no checkpoint-*.pth exists yet.",
+    )
+    parser.add_argument(
+        "--ckpt-path",
+        default=_AUTO_CKPT_SAVE_PATH,
+        help=(
+            "Save prefix used by Okery (files become prefix-<epoch>.pth). Default: "
+            "<run-output-dir>/checkpoint.pth"
+        ),
+    )
     parser.add_argument("--results") # path where to save the evaluation results
     
     # you may not train the model for 273 epochs once, and want to split it into several tasks.
@@ -214,15 +384,31 @@ if __name__ == "__main__":
     
     parser.add_argument("--root") # gpu cloud platform special
     args = parser.parse_args()
-    
-    if args.ckpt_path is None:
-        args.ckpt_path = "./checkpoint.pth"
-    if args.results is None:
-        args.results = os.path.join(os.path.dirname(args.ckpt_path), "results.json")
-        
+
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    workspace_parent = os.path.dirname(repo_dir)
+
     begin_time = time.time()
-    print("{}.txt".format(int(begin_time)))
-    
+    run_stamp = str(int(begin_time))
+    print("{}.txt".format(run_stamp))
+
+    if args.run_output_dir is None:
+        args.run_output_dir = os.path.join(workspace_parent, run_stamp)
+    args.run_output_dir = os.path.abspath(os.path.expanduser(args.run_output_dir))
+
+    if args.ckpt_path is _AUTO_CKPT_SAVE_PATH:
+        args.ckpt_path = os.path.join(args.run_output_dir, "checkpoint.pth")
+    else:
+        args.ckpt_path = os.path.abspath(os.path.expanduser(args.ckpt_path))
+
+    if args.results is None:
+        args.results = os.path.join(args.run_output_dir, "results.json")
+
+    if args.pretrained_path is None:
+        args.pretrained_path = os.path.join(repo_dir, "yolov5s_coco.pth")
+    elif not os.path.isabs(args.pretrained_path):
+        args.pretrained_path = os.path.abspath(os.path.expanduser(args.pretrained_path))
+
     main(args)
     
     # for gpu rent platform
